@@ -1,0 +1,103 @@
+// The flaremail Worker. This file is at the repository root so that the
+// Deploy to Cloudflare button can build the whole workspace (see README).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "flaremail",
+  "main": "apps/worker/src/index.ts",
+  "compatibility_date": "2026-11-20",
+  "upload_source_maps": true,
+  "observability": { "enabled": true },
+
+  // Any hostname other than WEB_HOSTNAME, including workers.dev, serves only
+  // the API and accepts only API keys and proxy tokens.
+  "workers_dev": true,
+
+  // The built web inbox. The Worker runs first on every request, so it can
+  // check the Access token before it serves a file.
+  "assets": {
+    "directory": "apps/web/dist",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "single-page-application"
+  },
+
+  // Directory: domains, addresses, mailboxes, users and credentials.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "flaremail",
+      // Written by drizzle-kit from apps/worker/src/directory/schema.ts.
+      "migrations_dir": "apps/worker/migrations/directory","database_id": "2c0f0634-d2bc-4e57-9dbb-9cf319b19891"
+    }
+  ],
+
+  // Raw messages, under mailboxes/<mailbox_id>/<object_id>.
+  "r2_buckets": [{ "binding": "MESSAGES", "bucket_name": "flaremail-messages","preview_bucket_name": "flaremail-messages" }],
+
+  // Each Mailbox object applies its own migrations (apps/worker/migrations/mailbox),
+  // which the Worker bundles as text.
+  "rules": [{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }],
+
+  // One Mailbox object per mailbox: folders, message index, search index.
+  // One MailImport object per import from another provider over IMAP.
+  "durable_objects": {
+    "bindings": [
+      { "name": "MAILBOX", "class_name": "Mailbox" },
+      { "name": "IMPORTS", "class_name": "MailImport" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Mailbox"] },
+    { "tag": "v2", "new_sqlite_classes": ["MailImport"] }
+  ],
+
+  "queues": {
+    // flaremail-events carries webhook deliveries and mailbox purges.
+    "producers": [{ "binding": "EVENTS", "queue": "flaremail-events" }],
+    "consumers": [
+      {
+        "queue": "flaremail-events",
+        "max_batch_size": 10,
+        "max_batch_timeout": 2,
+        "max_retries": 8
+      },
+      {
+        // Email Sending publishes delivery events here through an event
+        // subscription that domain setup creates.
+        "queue": "flaremail-email-events",
+        "max_batch_size": 50,
+        "max_batch_timeout": 5,
+        "max_retries": 5
+      }
+    ]
+  },
+
+  "send_email": [{ "name": "EMAIL" }],
+
+  // Daily maintenance: removes R2 objects that no index row points at.
+  "triggers": { "crons": ["17 3 * * *"] },
+
+  // A variable listed under "vars" becomes a required field on the Deploy to
+  // Cloudflare page, which cannot be left empty.
+  "vars": {
+    // The Cloudflare account the Worker runs in. The API token may reach
+    // several. The Worker keeps it in D1 too, as a deploy resets it to "".
+    "CF_ACCOUNT_ID": "2ac1639f6157c78ec3c31049cb9f6bf7"
+  },
+  // Setup, on the workers.dev address after the first deploy, chooses the web
+  // inbox's address, creates its Access application and makes the owner, and
+  // keeps them in D1. These variables, all optional, take precedence over what
+  // setup stored; set them in the dashboard, never here, so the Deploy button
+  // does not ask for them:
+  //   WEB_HOSTNAME        The web inbox's hostname, such as webmail.example.com.
+  //   ACCESS_TEAM_DOMAIN  Zero Trust team domain, such as myteam.cloudflareaccess.com.
+  //   ACCESS_AUD          Audience tag of the Access application on the web hostname.
+  //   OWNER_EMAIL         The address that may create the owner account at first
+  //                       sign-in, for a deployment set up by hand.
+  // keep_vars stops a deploy from deleting the ones set in the dashboard.
+  "keep_vars": true,
+  // Secrets, set with `wrangler secret put` or in the dashboard:
+  //   FLAREMAIL_CF_API_TOKEN  Cloudflare API token that flaremail sets itself
+  //                           up with (README, Deploy). Setup asks for it once
+  //                           more, to tell that the visitor deployed.
+}

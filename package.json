@@ -1,0 +1,40 @@
+{
+  "name": "flaremail",
+  "private": true,
+  "description": "Mailboxes on your own domains, in your own Cloudflare account",
+  "license": "MIT",
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "dev:setup": "node scripts/dev-setup.mjs",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "check-types": "turbo run check-types",
+    "format": "prettier --write \"**/*.{ts,tsx,md}\"",
+    "deploy": "pnpm run build && pnpm run db:migrate && wrangler deploy",
+    "db:migrate": "node scripts/check-d1-baseline.mjs --remote && wrangler d1 migrations apply DB --remote"
+  },
+  "cloudflare": {
+    "bindings": {
+      "FLAREMAIL_CF_API_TOKEN": {
+        "description": "A Cloudflare API token that flaremail sets itself up with. [Create it here](https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22email_routing_rule%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22email_sending%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22queues%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22access%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22access_acct%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=flaremail): the page ticks every permission flaremail needs; the README lists them, to make the token by hand. Keep a copy: you paste it once more on the setup page, to show it is you."
+      },
+      "CF_ACCOUNT_ID": {
+        "description": "The ID of the Cloudflare account you deploy to: the 32 characters after `dash.cloudflare.com/` in the address bar when you are in that account."
+      }
+    }
+  },
+  "devDependencies": {
+    "oxlint": "1.95.0",
+    "prettier": "3.9.6",
+    "turbo": "^2.11.13",
+    "typescript": "7.0.2",
+    "wrangler": "^4.171.1"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.25.1"
+    }
+  }
+}

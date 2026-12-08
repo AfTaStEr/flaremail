@@ -1,0 +1,49 @@
+import { QueryClient } from "@tanstack/react-query";
+import { createRouter } from "@tanstack/react-router";
+import { routeTree } from "./routeTree.gen";
+import { ApiError } from "./lib/api";
+import { Loading } from "./components/ui";
+
+export const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 10_000,
+      // Client errors will not fix themselves on retry.
+      retry: (count, err) => !(err instanceof ApiError && err.status >= 400 && err.status < 500) && count < 2,
+      refetchOnWindowFocus: true,
+    },
+  },
+});
+
+// A folder's slug "label/City Bank" is one route segment, so the router writes it as
+// "label%2FCity%20Bank". The address bar shows it as Gmail does: /label/City+Bank, with a
+// "/" inside the name kept as %2F (label/Projects%2F2026). The name is percent-encoded,
+// so a "+" in it is %2B and a literal "+" always stands for a space.
+const LABEL_PUBLIC = /^(\/mail\/[^/]+\/)label\/([^/]+)/;
+const LABEL_ROUTED = /^(\/mail\/[^/]+\/)label%2F([^/]+)/i;
+
+export const router = createRouter({
+  routeTree,
+  rewrite: {
+    input: ({ url }) => {
+      url.pathname = url.pathname.replace(LABEL_PUBLIC, (_, head: string, name: string) => `${head}label%2F${name.replaceAll("+", "%20")}`);
+      return url;
+    },
+    output: ({ url }) => {
+      url.pathname = url.pathname.replace(LABEL_ROUTED, (_, head: string, name: string) => `${head}label/${name.replaceAll("%20", "+")}`);
+      return url;
+    },
+  },
+  context: { queryClient },
+  defaultPreload: "intent",
+  // Query owns caching; the router always asks it.
+  defaultPreloadStaleTime: 0,
+  defaultPendingComponent: () => <Loading />,
+  scrollRestoration: true,
+});
+
+declare module "@tanstack/react-router" {
+  interface Register {
+    router: typeof router;
+  }
+}

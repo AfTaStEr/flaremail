@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Updates a copy of flaremail to the latest flaremail release and pushes the
+# update, which Workers Builds then deploys. .github/workflows/update.yml runs
+# it in the copy once a day; it also works by hand from a clone of the copy
+# (see "Updating" in the README).
+#
+# A release is a tag such as v1.2.0 on flaremail's repository; pre-releases
+# such as v1.2.0-rc.1 are skipped. Copies follow releases rather than the main
+# branch, so a change reaches them only once it is released on purpose.
+#
+# The copy the Deploy to Cloudflare button makes is not a fork: it has none of
+# flaremail's history, so `git pull` cannot merge the two. This script finds
+# the flaremail commit the copy last took instead: the one recorded in the
+# last update's Flaremail-Upstream trailer, the merge base if the histories
+# are shared, or, on a button copy's first update, the flaremail commit whose
+# files differ least from the copy's first commit. It then merges flaremail's
+# changes since that commit with the copy's own, such as resource IDs the
+# button wrote into wrangler.jsonc, and pushes the result as one commit on top
+# of the copy. If both changed the same lines, it stops and names the files.
+#
+# In GitHub Actions it leaves .github/workflows as the copy has it, because
+# GitHub does not let a workflow's token change workflow files. The button
+# leaves .github out of its copy, so run from a clone of a GitHub copy that
+# has never had .github/workflows/update.yml, it adds the workflow.
+#
+# Environment:
+#   UPSTREAM_URL     flaremail's repository.
+#   UPSTREAM_REF     what to update to: the newest release by default, or a
+#                    tag or branch, such as refs/tags/v1.2.0 or main.
+#   UPSTREAM_BRANCH  flaremail's main branch (main by default). It is fetched
+#                    only to find the flaremail commits that earlier updates
+#                    took, never merged.
+#   BRANCH           the branch to update (the checked-out branch by default).
+
+set -euo pipefail
+
+UPSTREAM_URL=${UPSTREAM_URL:-https://github.com/sakibhasandev/flaremail.git}
+UPSTREAM_BRANCH=${UPSTREAM_BRANCH:-main}
+UPSTREAM_REF=${UPSTREAM_REF:-}
+TRAILER=Flaremail-Upstream
+
+in_actions() { [ "${GITHUB_ACTIONS:-}" = true ]; }
+
+# say <notice|warning|error> <message>: an annotation in GitHub Actions.
+say() {
+  if in_actions; then echo "::$1::$2"; else echo "$2"; fi
+}
+
+short() { git rev-parse --short=12 "$1"; }
+
+BRANCH=${BRANCH:-$(git symbolic-ref --short -q HEAD || true)}
+if [ -z "$BRANCH" ]; then
+  say error "Check out the branch to update first."
+  exit 1
+fi
+
+git remote get-url upstream >/dev/null 2>&1 || git remote add upstream "$UPSTREAM_URL"
+git fetch --quiet --no-tags upstream "+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/$UPSTREAM_BRANCH"
+
+if [ -z "$UPSTREAM_REF" ]; then
+  tag=$(git ls-remote --tags --refs --sort=-v:refname upstream 'v*' |
+    sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+  if [ -z "$tag" ]; then
+    say notice "flaremail has no release yet, so there is nothing to update to."
+    exit 0
+  fi
+  UPSTREAM_REF=refs/tags/$tag
+fi
+git fetch --quiet --no-tags upstream "$UPSTREAM_REF"
+theirs=$(git rev-parse 'FETCH_HEAD^{commit}')
+name=${UPSTREAM_REF#refs/tags/}
+name=${name#refs/heads/}
+label="$name ($(short "$theirs"))"
+
+# The Deploy to Cloudflare button leaves .github out of the copy it makes, so
+# a button copy starts without the workflow that updates it. Commit flaremail's
+# workflow first, so the merge below keeps it and the update pushes it. A copy
+# that had the workflow and removed it is left as it is. A workflow's token
+# cannot add workflow files, so this runs only from a clone.
+workflow=.github/workflows/update.yml
+added=
+case $(git config --get remote.origin.url || true) in
+  *github.com[:/]*) on_github=true ;;
+  *) on_github= ;;
+esac
+if ! in_actions && [ -n "$on_github" ] &&
+  [ -z "$(git log -n1 --format=%H HEAD -- "$workflow")" ] &&
+  blob=$(git rev-parse -q --verify "$theirs:$workflow"); then
+  tmp=$(mktemp -d)
+  GIT_INDEX_FILE=$tmp/index git read-tree HEAD
+  GIT_INDEX_FILE=$tmp/index git update-index --add --cacheinfo "100644,$blob,$workflow"
+  tree=$(GIT_INDEX_FILE=$tmp/index git write-tree)
+  rm -rf "$tmp"
+  added=$(git commit-tree "$tree" -p HEAD \
+    -m "Add the Update flaremail workflow" \
+    -m "It keeps this copy up to date with flaremail's releases. The Deploy to Cloudflare button left it out.")
+  git merge --ff-only --quiet "$added"
+  say notice "Added $workflow, which keeps this copy up to date. The Deploy button leaves it out."
+fi
+
+# up_to_date: ends the run when the copy already has the release, pushing the
+# workflow if it was just added.
+up_to_date() {
+  if [ -n "$added" ]; then
+    git push --quiet origin "HEAD:refs/heads/$BRANCH"
+  fi
+  say notice "Already up to date with flaremail $label."
+  exit 0
+}
+
+if git merge-base --is-ancestor "$theirs" HEAD; then
+  up_to_date
+fi
+
+# The flaremail commit the copy last took.
+base=
+last=$(git log --format="%(trailers:key=$TRAILER,valueonly,separator=)" HEAD |
+  grep -m1 -E '^[0-9a-f]{40,64}$' || true)
+if [ -n "$last" ] && git cat-file -e "$last^{commit}" 2>/dev/null; then
+  base=$last
+fi
+# Shared history, as in a fork or a copy someone merged by hand: the merge
+# base, if it is newer.
+if mb=$(git merge-base HEAD "$theirs"); then
+  if [ -z "$base" ] || git merge-base --is-ancestor "$base" "$mb"; then
+    base=$mb
+  fi
+fi
+# A button copy's first update: the flaremail commit it was made from. The
+# button may have changed a few files, such as wrangler.jsonc.
+if [ -z "$base" ]; then
+  root=$(git rev-list --max-parents=0 HEAD | tail -n1)
+  fewest=
+  for c in $(git rev-list "$theirs" "refs/remotes/upstream/$UPSTREAM_BRANCH"); do
+    n=$(git diff --name-only "$c" "$root" | wc -l | tr -d ' ')
+    if [ -z "$fewest" ] || [ "$n" -lt "$fewest" ]; then
+      base=$c
+      fewest=$n
+    fi
+    [ "$n" -eq 0 ] && break
+  done
+  if [ -z "$base" ] || [ "$fewest" -gt 10 ]; then
+    say error "Could not tell which flaremail commit this copy was made from: the closest differs in ${fewest:-all} files. Merge $UPSTREAM_URL by hand."
+    exit 1
+  fi
+  say notice "First update. This copy was made from flaremail $(short "$base") (files changed since: $fewest)."
+fi
+
+# The copy already has this release or something newer, such as a main
+# branch commit it took before copies followed releases. Merging would undo
+# the newer changes.
+if git merge-base --is-ancestor "$theirs" "$base"; then
+  up_to_date
+fi
+
+set +e
+merged=$(git merge-tree --write-tree --name-only --merge-base="$base" HEAD "$theirs")
+status=$?
+set -e
+tree=${merged%%$'\n'*}
+if [ "$status" -eq 1 ]; then
+  # Conflicts: the tree's ID, then one conflicted file per line, then a blank
+  # line. The tree has the conflicted files with conflict markers in them.
+  files=$(printf '%s\n' "$merged" | sed -n '2,/^$/p' | sed '/^$/d' | paste -sd ' ' -)
+  if in_actions; then
+    say error "flaremail and this copy both changed the same lines in: $files. Update by hand instead (see Updating in flaremail's README)."
+    exit 1
+  fi
+  git read-tree -u -m HEAD "$tree"
+  echo "flaremail and this copy both changed the same lines in: $files."
+  echo "The update is in your working tree. In those files, keep what you want between"
+  echo "<<<<<<< and >>>>>>> and remove the markers, then run:"
+  echo
+  echo "  git commit -am 'Update flaremail to $name' -m '$TRAILER: $theirs' && git push"
+  echo
+  echo "Keep the $TRAILER line: the next update starts from it."
+  exit 1
+elif [ "$status" -ne 0 ]; then
+  exit "$status"
+fi
+
+if in_actions; then
+  tmp=$(mktemp -d)
+  export GIT_INDEX_FILE=$tmp/index
+  git read-tree "$tree"
+  git rm -r -q -f --cached --ignore-unmatch .github/workflows
+  if git cat-file -e HEAD:.github/workflows 2>/dev/null; then
+    git read-tree --prefix=.github/workflows/ HEAD:.github/workflows
+  fi
+  tree=$(git write-tree)
+  unset GIT_INDEX_FILE
+  rm -rf "$tmp"
+
+  ours=$(git rev-parse -q --verify HEAD:.github/workflows/update.yml || true)
+  new=$(git rev-parse -q --verify "$theirs:.github/workflows/update.yml" || true)
+  if [ -n "$ours" ] && [ "$ours" != "$new" ]; then
+    say warning "flaremail's .github/workflows/update.yml differs from this copy's, and a workflow cannot change it. Copy it from $UPSTREAM_URL by hand."
+  fi
+fi
+
+if [ "$tree" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+  up_to_date
+fi
+
+changes=$(git log -n 50 --format='- %s' "$base..$theirs")
+commit=$(git commit-tree "$tree" -p HEAD \
+  -m "Update flaremail to $name" \
+  -m "${changes:-No new commits.}" \
+  -m "$TRAILER: $theirs")
+git push --quiet origin "$commit:refs/heads/$BRANCH"
+git merge --ff-only --quiet "$commit" 2>/dev/null ||
+  echo "Run git pull to bring this clone up to date."
+say notice "Updated $BRANCH to flaremail $label. Workers Builds deploys it next."

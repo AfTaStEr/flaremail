@@ -1,0 +1,172 @@
+import { afterAll, beforeAll, vi } from "vitest";
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { env, exports } from "cloudflare:workers";
+import type { Mailbox, Me } from "@flaremail/api";
+import { app } from "../src/http/app";
+import { handleEmail } from "../src/mail/receive";
+import { invalidateConfig } from "../src/config";
+import type { AppEnv } from "../src/env";
+
+/** A raw message from header and body lines, with CRLF line ends. */
+export function mime(lines: string[]): Uint8Array {
+  return new TextEncoder().encode(lines.join("\r\n"));
+}
+
+export const WEB = "http://localhost";
+export const API = "http://api.test";
+
+/** A request body sent as JSON, with its Content-Type added to `headers`; undefined for none. */
+export function jsonBody(headers: Record<string, string>, body: unknown): BodyInit | undefined {
+  if (body === undefined) return undefined;
+  headers["Content-Type"] = "application/json";
+  return JSON.stringify(body);
+}
+
+/** A request to the web hostname, signed in as the owner (dev bypass). */
+export async function web(path: string, init: { method?: string; body?: unknown; origin?: string } = {}): Promise<Response> {
+  const headers: Record<string, string> = { Origin: init.origin ?? WEB };
+  const body = jsonBody(headers, init.body);
+  return exports.default.fetch(new Request(`${WEB}${path}`, { method: init.method ?? "GET", headers, body }));
+}
+
+/** A request straight to the HTTP app with bindings of the test's own, once what it left running is done. */
+export async function fetchApp(request: Request, bindings: AppEnv): Promise<Response> {
+  const ctx = createExecutionContext();
+  const res = await app.fetch(request, bindings, ctx);
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+/** A request to the API hostname with a bearer credential. */
+export async function api(
+  token: string | null,
+  path: string,
+  init: { method?: string; body?: unknown; raw?: Uint8Array; headers?: Record<string, string> } = {},
+): Promise<Response> {
+  const headers: Record<string, string> = { ...init.headers };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let body: BodyInit | undefined;
+  if (init.raw) {
+    headers["Content-Type"] = "message/rfc822";
+    body = init.raw;
+  } else body = jsonBody(headers, init.body);
+  return exports.default.fetch(new Request(`${API}${path}`, { method: init.method ?? "GET", headers, body }));
+}
+
+export async function json<T>(res: Response | Promise<Response>): Promise<T> {
+  const r = await res;
+  const text = await r.text();
+  if (!r.ok) throw new Error(`${r.status}: ${text}`);
+  return JSON.parse(text) as T;
+}
+
+/** The domain example.com, added without the Cloudflare API, and a mailbox on it for the owner: alice@example.com. */
+export async function aliceMailbox(): Promise<{ me: Me; mailbox: Mailbox }> {
+  const me = await json<Me>(web("/v1/me"));
+  await json(web("/v1/domains", { method: "POST", body: { name: "example.com", mode: "manual" } }));
+  const mailbox = await json<Mailbox>(
+    web("/v1/mailboxes", { method: "POST", body: { display_name: "Alice", address: "alice@example.com", user_ids: [me.user!.id] } }),
+  );
+  return { me, mailbox };
+}
+
+/** Delivers a message as Email Routing would, and returns the rejection reason if any. */
+export async function deliver(raw: Uint8Array, from: string, to: string): Promise<string | null> {
+  let rejected: string | null = null;
+  const message = {
+    from,
+    to,
+    raw: new Response(raw).body!,
+    rawSize: raw.length,
+    headers: new Headers(),
+    setReject: (reason: string) => {
+      rejected = reason;
+    },
+    forward: async () => ({ messageId: "" }),
+    reply: async () => ({ messageId: "" }),
+  } as unknown as ForwardableEmailMessage;
+  await handleEmail(message, env as unknown as AppEnv);
+  return rejected;
+}
+
+let seq = 0;
+/** A simple text message with a unique Message-ID. */
+export function textMessage(opts: { from?: string; to?: string; subject?: string; body?: string; headers?: string[] } = {}): Uint8Array {
+  seq++;
+  return mime([
+    `From: ${opts.from ?? "Eve <eve@sender.test>"}`,
+    `To: ${opts.to ?? "alice@example.com"}`,
+    `Subject: ${opts.subject ?? `message ${seq}`}`,
+    `Message-ID: <t${seq}.${Date.now()}@sender.test>`,
+    "Date: Mon, 07 Dec 2026 12:00:00 +0000",
+    ...(opts.headers ?? []),
+    "",
+    opts.body ?? `body ${seq}`,
+    "",
+  ]);
+}
+
+// ---------------------------------------------------------------- a stand-in for the Cloudflare API
+
+export const ACCOUNT = "acc_1";
+/** The account's zone. */
+export const EXAMPLE_ZONE = { id: "zone_1", name: "example.com", status: "active", account: { id: ACCOUNT, name: "Acme" } };
+
+/** A call the Worker made to the Cloudflare API. */
+export interface CloudflareCall {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+/** A successful Cloudflare API answer. */
+export const ok = (result: unknown) => Response.json({ success: true, errors: [], result });
+
+/** A failed Cloudflare API answer. */
+export const cfError = (status: number, error: { code?: number; message: string }) =>
+  Response.json({ success: false, errors: [error], result: null }, { status });
+
+/** Answers finding the account, and a domain's zone by name: one account, whose only zone is example.com. */
+function accountLookups(method: string, path: string): Response | undefined {
+  if (method !== "GET") return undefined;
+  if (path.startsWith("/accounts?")) return ok([{ id: ACCOUNT, name: "Acme" }]);
+  if (path.startsWith("/zones?name=")) return ok(path === "/zones?name=example.com" ? [EXAMPLE_ZONE] : []);
+  return undefined;
+}
+
+/**
+ * For the tests in a file, answers the Worker's calls to the Cloudflare API with `answer`, and
+ * records each in `calls`. What `answer` leaves out is answered as one account whose only zone is
+ * example.com would, or else gets a 404. `elsewhere` answers requests to other hosts first; what
+ * it leaves out goes to the network as usual.
+ */
+export function stubCloudflare(
+  calls: CloudflareCall[],
+  answer: (method: string, path: string, body: unknown) => Response | undefined,
+  elsewhere?: (url: URL) => Response | undefined,
+): void {
+  beforeAll(() => {
+    invalidateConfig();
+    const real = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      const other = elsewhere?.(url);
+      if (other) return other;
+      if (url.hostname !== "api.cloudflare.com") return real(input, init);
+      const path = url.pathname.replace("/client/v4", "") + url.search;
+      const text = await req.text();
+      const body = text ? JSON.parse(text) : undefined;
+      calls.push({ method: req.method, path, body });
+      return (
+        answer(req.method, path, body) ??
+        accountLookups(req.method, path) ??
+        cfError(404, { code: 7003, message: `stub: no route ${req.method} ${path}` })
+      );
+    });
+  });
+  afterAll(() => {
+    vi.restoreAllMocks();
+    invalidateConfig();
+  });
+}

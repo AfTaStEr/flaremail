@@ -1,0 +1,25 @@
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { RouterProvider } from "@tanstack/react-router";
+import { queryClient, router } from "./router";
+import { Tooltip } from "@base-ui/react/tooltip";
+import { ConfirmProvider, ToastProvider } from "./components/ui";
+import { applyLook } from "./lib/display";
+import "./index.css";
+
+applyLook();
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <ToastProvider>
+        <Tooltip.Provider delay={500}>
+          <ConfirmProvider>
+            <RouterProvider router={router} />
+          </ConfirmProvider>
+        </Tooltip.Provider>
+      </ToastProvider>
+    </QueryClientProvider>
+  </StrictMode>,
+);
